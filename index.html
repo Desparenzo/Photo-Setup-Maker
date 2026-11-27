@@ -48,6 +48,79 @@
       return Math.random().toString(36).substring(2, 15);
     };
 
+    const getFilenameLabel = (file) => {
+      const filename = file?.name || '';
+      const lastDot = filename.lastIndexOf('.');
+      return lastDot > 0 ? filename.slice(0, lastDot) : filename;
+    };
+
+    const formatFilenameLabel = (file, mode) => {
+      const label = getFilenameLabel(file);
+      if (mode === 'upper') return label.toLocaleUpperCase();
+      if (mode === 'words') {
+        return label.toLocaleLowerCase().replace(/(^|[\s_-])([a-z])/g, (match, separator, letter) => separator + letter.toLocaleUpperCase());
+      }
+      if (mode === 'first') {
+        const lower = label.toLocaleLowerCase();
+        return lower.replace(/[a-z]/i, letter => letter.toLocaleUpperCase());
+      }
+      return label;
+    };
+
+    // Estimate filename wrapping using browser text metrics so the layout reserves
+    // enough vertical room before the PDF is generated.
+    const wrapTextIntoLines = (text, maxWidthMm, fontSizePt) => {
+      if (!text) return [];
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      const fontPx = Math.max(4, Number(fontSizePt) || 8) * 96 / 72;
+      ctx.font = `${fontPx}px Arial`;
+      const maxWidthPx = Math.max(1, (Number(maxWidthMm) - 1) * 96 / 25.4);
+      const lines = [];
+      let currentLine = '';
+
+      const addLongWord = (word) => {
+        let chunk = '';
+        for (const character of word) {
+          const candidate = chunk + character;
+          if (ctx.measureText(candidate).width <= maxWidthPx || !chunk) {
+            if (ctx.measureText(candidate).width <= maxWidthPx) {
+              chunk = candidate;
+            } else {
+              if (chunk) lines.push(chunk);
+              chunk = character;
+            }
+          } else {
+            lines.push(chunk);
+            chunk = character;
+          }
+        }
+        return chunk;
+      };
+
+      String(text).trim().split(/\s+/).filter(Boolean).forEach(word => {
+        const candidate = currentLine ? `${currentLine} ${word}` : word;
+        if (ctx.measureText(candidate).width <= maxWidthPx) {
+          currentLine = candidate;
+          return;
+        }
+
+        if (currentLine) {
+          lines.push(currentLine);
+          currentLine = '';
+        }
+
+        if (ctx.measureText(word).width <= maxWidthPx) {
+          currentLine = word;
+        } else {
+          currentLine = addLongWord(word);
+        }
+      });
+
+      if (currentLine) lines.push(currentLine);
+      return lines.length ? lines : [String(text)];
+    };
+
     // --- Constants ---
     const PRESETS = [
       { name: 'Image 1 Layout (35.4x43.1)', w: 35.457, h: 43.124 },
@@ -72,6 +145,17 @@
         margin: 12.7, // 0.5 inches in mm
         spacingX: 2, // mm
         spacingY: 2, // mm
+        addFilenamesAsLabel: false,
+        labelFontSize: 8, // PDF points
+        labelCase: 'words',
+        useGlobalImageSize: false,
+        globalWidth: PRESETS[0].w,
+        globalHeight: PRESETS[0].h,
+        useGlobalFitMode: false,
+        globalFitMode: 'cover',
+        useGlobalBorder: false,
+        globalBorderWidth: 0,
+        wrapFilenames: false,
       });
       const [jsPdfLoaded, setJsPdfLoaded] = useState(false);
       const [isGenerating, setIsGenerating] = useState(false);
@@ -137,6 +221,17 @@
         setPhotos(photos.map(p => p.id === id ? { ...p, width: preset.w, height: preset.h } : p));
       };
 
+      const applyGlobalPreset = (preset) => {
+        setSettings(prev => ({ ...prev, globalWidth: preset.w, globalHeight: preset.h }));
+      };
+
+      const getEffectivePhotoSettings = (photo) => ({
+        width: settings.useGlobalImageSize ? (parseFloat(settings.globalWidth) || 0) : (parseFloat(photo.width) || 0),
+        height: settings.useGlobalImageSize ? (parseFloat(settings.globalHeight) || 0) : (parseFloat(photo.height) || 0),
+        fitMode: settings.useGlobalFitMode ? settings.globalFitMode : photo.fitMode,
+        borderWidth: settings.useGlobalBorder ? (parseFloat(settings.globalBorderWidth) || 0) : (parseFloat(photo.borderWidth) || 0)
+      });
+
       const updateSetting = (field, value) => {
         setSettings({ ...settings, [field]: Number(value) || 0 });
       };
@@ -160,8 +255,19 @@
         });
 
         itemsToPlace.forEach(item => {
-          const itemW = parseFloat(item.width) || 0;
-          const itemH = parseFloat(item.height) || 0;
+          const effectiveSettings = getEffectivePhotoSettings(item);
+          const itemW = effectiveSettings.width;
+          const itemH = effectiveSettings.height;
+          const selectedLabelSize = Math.max(4, Number(settings.labelFontSize) || 8);
+          const labelText = settings.addFilenamesAsLabel ? formatFilenameLabel(item.file, settings.labelCase) : '';
+          const labelLines = settings.addFilenamesAsLabel
+            ? (settings.wrapFilenames
+                ? wrapTextIntoLines(labelText, itemW, selectedLabelSize)
+                : [labelText])
+            : [];
+          const lineHeightMm = selectedLabelSize * 25.4 / 72 * 1.15;
+          const labelH = settings.addFilenamesAsLabel ? Math.max(4.5, labelLines.length * lineHeightMm + 0.8) : 0;
+          const layoutH = itemH + labelH;
 
           if (currentX + itemW > usableWidth + 0.1) {
             currentX = settings.margin;
@@ -169,7 +275,7 @@
             rowHeight = 0;
           }
 
-          if (currentY + itemH > usableHeight + 0.1) {
+          if (currentY + layoutH > usableHeight + 0.1) {
             if (currentPage.length > 0) pages.push(currentPage);
             currentPage = [];
             currentX = settings.margin;
@@ -182,11 +288,16 @@
             x: currentX,
             y: currentY,
             width: itemW,
-            height: itemH
+            height: itemH,
+            fitMode: effectiveSettings.fitMode,
+            borderWidth: effectiveSettings.borderWidth,
+            layoutHeight: layoutH,
+            labelHeight: labelH,
+            labelLines: labelLines
           });
 
           currentX += itemW + settings.spacingX;
-          rowHeight = Math.max(rowHeight, itemH);
+          rowHeight = Math.max(rowHeight, layoutH);
         });
 
         if (currentPage.length > 0) pages.push(currentPage);
@@ -288,6 +399,39 @@
               }
 
               doc.addImage(highDpiDataUrl, 'JPEG', pos.x, pos.y, pos.width, pos.height);
+
+              if (settings.addFilenamesAsLabel) {
+                const filenameLabel = formatFilenameLabel(pos.file, settings.labelCase);
+                if (filenameLabel) {
+                  let fontSize = Math.max(4, Number(settings.labelFontSize) || 8);
+                  doc.setFont('helvetica', 'normal');
+                  doc.setFontSize(fontSize);
+
+                  // Without wrapping, reduce the font only as much as needed to keep
+                  // the complete filename on one line. With wrapping, preserve size.
+                  if (!settings.wrapFilenames) {
+                    while (fontSize > 4 && doc.getTextWidth(filenameLabel) > pos.width - 1) {
+                      fontSize -= 0.5;
+                      doc.setFontSize(fontSize);
+                    }
+                  }
+
+                  const labelLines = settings.wrapFilenames
+                    ? (pos.labelLines && pos.labelLines.length ? pos.labelLines : [filenameLabel])
+                    : [filenameLabel];
+                  const fontSizeMm = fontSize * 25.4 / 72;
+                  const lineHeightMm = fontSizeMm * 1.15;
+                  const textBlockHeight = labelLines.length * lineHeightMm;
+                  const verticalPadding = Math.max(0, ((pos.labelHeight || 4.5) - textBlockHeight) / 2);
+                  const firstBaseline = pos.y + pos.height + verticalPadding + fontSizeMm * 0.85;
+
+                  doc.setTextColor(0, 0, 0);
+                  doc.text(labelLines, pos.x + (pos.width / 2), firstBaseline, {
+                    align: 'center',
+                    lineHeightFactor: 1.15
+                  });
+                }
+              }
             }
           }
           
@@ -356,6 +500,126 @@
                     </div>
                   </div>
                 </div>
+                <div className="mt-4 flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    id="addFilenamesAsLabel"
+                    checked={settings.addFilenamesAsLabel}
+                    onChange={(e) => setSettings(prev => ({ ...prev, addFilenamesAsLabel: e.target.checked }))}
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <label htmlFor="addFilenamesAsLabel" className="text-sm text-slate-600 cursor-pointer select-none">
+                    Add filenames as label
+                  </label>
+                </div>
+
+                {settings.addFilenamesAsLabel && (
+                  <div className="mt-4 grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-slate-500 mb-1">Text Size (pt)</label>
+                      <div className="flex items-center gap-1">
+                        <button type="button" onClick={() => setSettings(prev => ({ ...prev, labelFontSize: Math.max(4, (Number(prev.labelFontSize) || 8) - 0.5) }))} className="px-2 py-1.5 border border-slate-300 rounded bg-white text-sm hover:bg-slate-100" aria-label="Decrease label text size">−</button>
+                        <input type="number" min="4" max="48" step="0.5" value={settings.labelFontSize} onChange={(e) => setSettings(prev => ({ ...prev, labelFontSize: Math.min(48, Math.max(4, Number(e.target.value) || 4)) }))} className="min-w-0 w-full bg-white border border-slate-300 rounded-md px-2 py-1.5 text-sm" />
+                        <button type="button" onClick={() => setSettings(prev => ({ ...prev, labelFontSize: Math.min(48, (Number(prev.labelFontSize) || 8) + 0.5) }))} className="px-2 py-1.5 border border-slate-300 rounded bg-white text-sm hover:bg-slate-100" aria-label="Increase label text size">+</button>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-500 mb-1">Text Capitalization</label>
+                      <select value={settings.labelCase} onChange={(e) => setSettings(prev => ({ ...prev, labelCase: e.target.value }))} className="w-full bg-white border border-slate-300 rounded-md px-2 py-1.5 text-sm">
+                        <option value="upper">CAPS ALL</option>
+                        <option value="words">Caps Each Word</option>
+                        <option value="first">Caps First Letter Only</option>
+                      </select>
+                    </div>
+                    <div className="col-span-2 mt-1 flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        id="wrapFilenames"
+                        checked={settings.wrapFilenames}
+                        onChange={(e) => setSettings(prev => ({ ...prev, wrapFilenames: e.target.checked }))}
+                        className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                      />
+                      <label htmlFor="wrapFilenames" className="text-sm text-slate-600 cursor-pointer select-none">
+                        Wrap long filenames to next line
+                      </label>
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              <section className="bg-slate-50 p-4 rounded-xl border border-slate-200">
+                <h2 className="text-sm font-semibold text-slate-700 uppercase tracking-wider flex items-center mb-3">
+                  <ImageIcon className="w-4 h-4 mr-2" />
+                  Global Image Settings (All Photos)
+                </h2>
+                <div className="flex items-center gap-2 mb-3">
+                  <input
+                    type="checkbox"
+                    id="useGlobalImageSize"
+                    checked={settings.useGlobalImageSize}
+                    onChange={(e) => setSettings(prev => ({ ...prev, useGlobalImageSize: e.target.checked }))}
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <label htmlFor="useGlobalImageSize" className="text-sm text-slate-700 cursor-pointer select-none">
+                    Use one size for all photos
+                  </label>
+                </div>
+                <div className="mb-3">
+                  <label className="block text-xs text-slate-500 mb-1">Apply preset to all</label>
+                  <select onChange={(e) => { if (e.target.value !== '') applyGlobalPreset(PRESETS[Number(e.target.value)]); e.target.value = ''; }} defaultValue="" className="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm">
+                    <option value="" disabled>Select a global preset...</option>
+                    {PRESETS.map((preset, index) => <option key={index} value={index}>{preset.name}</option>)}
+                  </select>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-500 mb-1">Global W (mm)</label>
+                    <input type="number" min="0.1" step="0.001" value={settings.globalWidth} onChange={(e) => setSettings(prev => ({ ...prev, globalWidth: Number(e.target.value) || 0 }))} className="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm" disabled={!settings.useGlobalImageSize} />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-500 mb-1">Global H (mm)</label>
+                    <input type="number" min="0.1" step="0.001" value={settings.globalHeight} onChange={(e) => setSettings(prev => ({ ...prev, globalHeight: Number(e.target.value) || 0 }))} className="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm" disabled={!settings.useGlobalImageSize} />
+                  </div>
+                </div>
+
+                <div className="mt-4 border-t border-slate-200 pt-3 space-y-3">
+                  <div>
+                    <div className="flex items-center gap-2 mb-2">
+                      <input
+                        type="checkbox"
+                        id="useGlobalFitMode"
+                        checked={settings.useGlobalFitMode}
+                        onChange={(e) => setSettings(prev => ({ ...prev, useGlobalFitMode: e.target.checked }))}
+                        className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                      />
+                      <label htmlFor="useGlobalFitMode" className="text-sm text-slate-700 cursor-pointer select-none">Use global fit mode for all photos</label>
+                    </div>
+                    <label className="block text-xs text-slate-500 mb-1">Global Fit / Fill / Stretch</label>
+                    <select value={settings.globalFitMode} onChange={(e) => setSettings(prev => ({ ...prev, globalFitMode: e.target.value }))} disabled={!settings.useGlobalFitMode} className="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm disabled:opacity-50">
+                      <option value="contain">Fit (Borders)</option>
+                      <option value="cover">Fill (Crop)</option>
+                      <option value="fill">Stretch</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center gap-2 mb-2">
+                      <input
+                        type="checkbox"
+                        id="useGlobalBorder"
+                        checked={settings.useGlobalBorder}
+                        onChange={(e) => setSettings(prev => ({ ...prev, useGlobalBorder: e.target.checked }))}
+                        className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                      />
+                      <label htmlFor="useGlobalBorder" className="text-sm text-slate-700 cursor-pointer select-none">Use global border for all photos</label>
+                    </div>
+                    <label className="block text-xs text-slate-500 mb-1">Global Border</label>
+                    <select value={settings.globalBorderWidth} onChange={(e) => setSettings(prev => ({ ...prev, globalBorderWidth: parseFloat(e.target.value) }))} disabled={!settings.useGlobalBorder} className="w-full bg-white border border-slate-300 rounded-md px-3 py-2 text-sm disabled:opacity-50">
+                      {BORDER_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                    </select>
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-3">Each global option overrides only its matching individual photo setting when enabled. Turn it off to restore individual control.</p>
               </section>
 
               <section>
@@ -389,8 +653,10 @@
                              <span className="bg-slate-100 text-slate-600 text-[10px] px-1.5 py-0.5 rounded font-bold whitespace-nowrap uppercase">Img {index + 1}</span>
                              <select 
                               onChange={(e) => applyPreset(photo.id, PRESETS[e.target.value])}
-                              className="text-[10px] border border-slate-200 rounded bg-slate-50 py-0.5 px-1 whitespace-nowrap"
+                              className="text-[10px] border border-slate-200 rounded bg-slate-50 py-0.5 px-1 whitespace-nowrap disabled:opacity-40"
                               defaultValue=""
+                              disabled={settings.useGlobalImageSize}
+                              title={settings.useGlobalImageSize ? 'Overridden by Global Image Size' : 'Set this photo size'}
                              >
                                <option value="" disabled>Presets...</option>
                                {PRESETS.map((p, i) => <option key={i} value={i}>{p.name}</option>)}
@@ -401,7 +667,9 @@
                                 <select 
                                   value={photo.borderWidth} 
                                   onChange={(e) => updatePhoto(photo.id, 'borderWidth', parseFloat(e.target.value))}
-                                  className="text-[10px] bg-transparent font-medium focus:outline-none"
+                                  className="text-[10px] bg-transparent font-medium focus:outline-none disabled:opacity-40"
+                                  disabled={settings.useGlobalBorder}
+                                  title={settings.useGlobalBorder ? 'Overridden by Global Border' : 'Set this photo border'}
                                 >
                                   {BORDER_OPTIONS.map(opt => (
                                     <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -413,11 +681,11 @@
                           <div className="grid grid-cols-2 gap-2">
                             <div>
                               <label className="block text-[10px] text-slate-500 uppercase font-semibold mb-1">W (mm)</label>
-                              <input type="number" step="0.001" value={photo.width} onChange={(e) => updatePhoto(photo.id, 'width', e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1.5 text-sm" />
+                              <input type="number" step="0.001" value={photo.width} onChange={(e) => updatePhoto(photo.id, 'width', e.target.value)} disabled={settings.useGlobalImageSize} title={settings.useGlobalImageSize ? 'Overridden by Global Image Size' : 'Photo width'} className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1.5 text-sm disabled:opacity-40" />
                             </div>
                             <div>
                               <label className="block text-[10px] text-slate-500 uppercase font-semibold mb-1">H (mm)</label>
-                              <input type="number" step="0.001" value={photo.height} onChange={(e) => updatePhoto(photo.id, 'height', e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1.5 text-sm" />
+                              <input type="number" step="0.001" value={photo.height} onChange={(e) => updatePhoto(photo.id, 'height', e.target.value)} disabled={settings.useGlobalImageSize} title={settings.useGlobalImageSize ? 'Overridden by Global Image Size' : 'Photo height'} className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1.5 text-sm disabled:opacity-40" />
                             </div>
                             <div>
                               <label className="block text-[10px] text-blue-600 uppercase font-semibold mb-1">Qty</label>
@@ -425,7 +693,7 @@
                             </div>
                             <div>
                               <label className="block text-[10px] text-slate-500 uppercase font-semibold mb-1">Fit</label>
-                              <select value={photo.fitMode} onChange={(e) => updatePhoto(photo.id, 'fitMode', e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1.5 text-xs">
+                              <select value={photo.fitMode} onChange={(e) => updatePhoto(photo.id, 'fitMode', e.target.value)} disabled={settings.useGlobalFitMode} title={settings.useGlobalFitMode ? 'Overridden by Global Fit Mode' : 'Set this photo fit mode'} className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1.5 text-xs disabled:opacity-40">
                                 <option value="cover">Fill (Crop)</option>
                                 <option value="contain">Fit (Borders)</option>
                                 <option value="fill">Stretch</option>
@@ -475,20 +743,31 @@
                   />
 
                   {page.map((pos, i) => (
-                    <div key={i} className="absolute bg-slate-100 overflow-hidden box-border"
+                    <div key={i} className="absolute box-border overflow-hidden"
                          style={{
                            left: `${(pos.x / 210) * 100}%`,
                            top: `${(pos.y / 297) * 100}%`,
                            width: `${(pos.width / 210) * 100}%`,
-                           height: `${(pos.height / 297) * 100}%`,
-                           // Visual representation of chosen border
-                           border: pos.borderWidth > 0 ? `${(pos.borderWidth / 210) * 800}px solid black` : 'none' 
+                           height: `${((pos.layoutHeight || pos.height) / 297) * 100}%`
                          }}>
-                      <img 
-                        src={pos.dataUrl} 
-                        alt="" 
-                        className={`w-full h-full ${pos.fitMode === 'contain' ? 'object-contain' : pos.fitMode === 'fill' ? 'object-fill' : 'object-cover'}`} 
-                      />
+                      <div className="w-full bg-slate-100 overflow-hidden box-border"
+                           style={{
+                             height: `${(pos.height / (pos.layoutHeight || pos.height)) * 100}%`,
+                             // Visual representation of chosen border
+                             border: pos.borderWidth > 0 ? `${(pos.borderWidth / 210) * 800}px solid black` : 'none'
+                           }}>
+                        <img
+                          src={pos.dataUrl}
+                          alt=""
+                          className={`w-full h-full ${pos.fitMode === 'contain' ? 'object-contain' : pos.fitMode === 'fill' ? 'object-fill' : 'object-cover'}`}
+                        />
+                      </div>
+                      {settings.addFilenamesAsLabel && (
+                        <div className={`w-full text-center leading-[1.15] text-slate-700 overflow-hidden ${settings.wrapFilenames ? 'whitespace-pre-line break-words' : 'whitespace-nowrap'}`}
+                             style={{ height: `${(pos.labelHeight / (pos.layoutHeight || pos.height)) * 100}%`, paddingTop: '1px', fontSize: `${(Math.max(4, Number(settings.labelFontSize) || 8) * 96 / 72)}px` }}>
+                          {(pos.labelLines && pos.labelLines.length ? pos.labelLines : [formatFilenameLabel(pos.file, settings.labelCase)]).join('\n')}
+                        </div>
+                      )}
                     </div>
                   ))}
                   <div className="absolute -bottom-8 w-full text-center text-sm text-slate-500 font-medium uppercase tracking-widest">
